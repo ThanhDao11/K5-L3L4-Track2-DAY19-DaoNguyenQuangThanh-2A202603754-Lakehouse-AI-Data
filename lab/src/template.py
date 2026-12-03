@@ -130,12 +130,39 @@ def run_direct_vs_catalog_drill(warehouse_dir: Optional[Path] = None) -> Dict[st
         - catalog_count_after_write: int
         - catalog_snapshot_advanced: bool
     """
-    _ = warehouse_dir
+    if warehouse_dir is None:
+        with tempfile.TemporaryDirectory(prefix="lab19_m2_") as temp:
+            return run_direct_vs_catalog_drill(Path(temp))
+
+    table_name = "logix.policy_chunks"
+    catalog = LocalIcebergCatalog(warehouse_dir)
+    table = catalog.create_table(table_name)
+    chunks = json.loads((RAW_DATA_DIR / "logix_corpus_v1.json").read_text(encoding="utf-8"))
+    for chunk in chunks:
+        chunk["chunk_hash"] = compute_chunk_hash(chunk["text"])
+    snap_before, _ = table.append_rows(chunks)
+
+    direct_reader = DirectPathTableReader(table.metadata_path)
+    direct_read_count = len(direct_reader.read_rows())
+    extra_chunk = {
+        **chunks[0],
+        "chunk_id": "CHUNK-M2-EXTRA",
+        "text": "Ghi chu kiem tra commit qua catalog.",
+    }
+    extra_chunk["chunk_hash"] = compute_chunk_hash(extra_chunk["text"])
+    direct_write_blocked = False
+    try:
+        direct_reader.write_rows([extra_chunk])
+    except PermissionError:
+        direct_write_blocked = True
+
+    catalog_table = catalog.load_table(table_name)
+    snap_after, _ = catalog_table.append_rows([extra_chunk])
     return {
-        "direct_read_count": 0,
-        "direct_write_blocked": False,
-        "catalog_count_after_write": 0,
-        "catalog_snapshot_advanced": False,
+        "direct_read_count": direct_read_count,
+        "direct_write_blocked": direct_write_blocked,
+        "catalog_count_after_write": len(catalog_table.read_rows()),
+        "catalog_snapshot_advanced": snap_after > snap_before and catalog_table.current_snapshot_id == snap_after,
     }
 
 
