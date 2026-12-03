@@ -186,15 +186,42 @@ def run_delete_but_still_there_drill(warehouse_dir: Optional[Path] = None) -> Di
            (`prior_snapshot_readable_after_expire == False`), and verify `recall_file.exists()` is STILL True!
         6. Call `table.remove_orphan_files()` -> verify `physical_file_exists_after_orphan_cleanup == False`.
     """
-    _ = warehouse_dir
+    if warehouse_dir is None:
+        with tempfile.TemporaryDirectory(prefix="lab19_m3_") as temp:
+            return run_delete_but_still_there_drill(Path(temp))
+
+    catalog = LocalIcebergCatalog(warehouse_dir)
+    table = catalog.create_table("logix.policy_chunks")
+    corpus = json.loads((RAW_DATA_DIR / "logix_corpus_v1.json").read_text(encoding="utf-8"))
+    recalled_rows = json.loads((RAW_DATA_DIR / "logix_recalled_chunk.json").read_text(encoding="utf-8"))
+    for chunk in corpus + recalled_rows:
+        chunk["chunk_hash"] = compute_chunk_hash(chunk["text"])
+    table.append_rows(corpus)
+    snap_before_delete, recall_file = table.append_rows(recalled_rows)
+    recalled_chunk_id = "CHUNK-RECALL-01"
+
+    table.logical_delete([recalled_chunk_id])
+    latest_rows = table.read_rows()
+    prior_rows = table.read_rows(snapshot_id=snap_before_delete)
+    file_exists_after_delete = recall_file.exists()
+
+    table.expire_snapshots(keep_last=1)
+    prior_snapshot_readable = True
+    try:
+        table.read_rows(snapshot_id=snap_before_delete)
+    except KeyError:
+        prior_snapshot_readable = False
+    file_exists_after_expire = recall_file.exists()
+
+    removed_orphans = table.remove_orphan_files()
     return {
-        "present_in_latest": True,
-        "present_in_prior_snapshot": False,
-        "physical_file_exists_after_delete": False,
-        "prior_snapshot_readable_after_expire": True,
-        "physical_file_exists_after_expire_before_orphan": False,
-        "physical_file_exists_after_orphan_cleanup": True,
-        "removed_orphan_files": [],
+        "present_in_latest": any(row["chunk_id"] == recalled_chunk_id for row in latest_rows),
+        "present_in_prior_snapshot": any(row["chunk_id"] == recalled_chunk_id for row in prior_rows),
+        "physical_file_exists_after_delete": file_exists_after_delete,
+        "prior_snapshot_readable_after_expire": prior_snapshot_readable,
+        "physical_file_exists_after_expire_before_orphan": file_exists_after_expire,
+        "physical_file_exists_after_orphan_cleanup": recall_file.exists(),
+        "removed_orphan_files": removed_orphans,
     }
 
 
